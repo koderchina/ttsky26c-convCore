@@ -178,9 +178,9 @@ end
 // Read timing:  odd_col  && odd_row
 // These are mutually exclusive → no read/write conflicts.
 // =============================================================================
+integer i;
 always @(posedge clk) begin
     if (!rst_n) begin
-        integer i;
         for (i = 0; i < POOL_HEIGHT; i = i + 1)
             r_col_buf[i] <= {DATA_WIDTH{1'b0}};
     end else if (i_valid && r_odd_row && r_row_hold_valid && r_even_col) begin

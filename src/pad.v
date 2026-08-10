@@ -2,9 +2,16 @@
 //  pad.v  —  zero-padding + the input-channel replica sequencer
 // =============================================================================
 //
-//  Buffers ONE column of ONE input channel and replays it against every input
-//  channel's weight slice, so a single physical conv/PE pipeline can compute a
-//  full multi-input-channel convolution serially.
+//  Holds a COLUMN POSITION while it sweeps the input channels: for each ic it
+//  fetches THAT channel's column of the image, then presents it against that
+//  channel's weight slice. The data changes every sweep -- only the column
+//  position is held -- so a single physical conv/PE pipeline computes a full
+//  multi-input-channel convolution serially.
+//
+//  ("Replica" here and in r_ic_sel is a holdover from the removed
+//  output-channel axis, where the SAME buffered data really was re-presented
+//  against different weights. On the ic axis it is new data each sweep; the
+//  FILL inside the ic loop below is what makes that concrete.)
 //
 //  Replay nesting — column -> ic -> row:
 //
@@ -32,6 +39,13 @@
 //    o_ic_last   this beat belongs to the final input channel -- conv.v uses
 //                it (delayed) to fire "a real column has fully landed" once
 //                per column instead of once per channel
+//    o_start     row 0 of EVERY ic sweep, NOT once per column position. Each
+//                sweep is a fresh column of data, so pe.v's history and
+//                conv.v's output-row counter must restart per channel. It is
+//                o_ic_last, never o_start, that marks the end of a column.
+//
+//  One column position therefore costs IN_CHANNELS * PADDED_HEIGHT replay
+//  beats, plus IN_CHANNELS * H_IN fill cycles on real columns.
 //
 //  Downstream backpressure (i_ds_ready): the position only advances on cycles
 //  where i_ds_ready is high. Otherwise it freezes and o_valid drops (one cycle

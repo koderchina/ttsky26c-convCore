@@ -6,6 +6,19 @@
 //  KERNEL_SIZE column-slots per output row, never a whole feature map, because
 //  a convolution window is only open for KERNEL_SIZE input columns.
 //
+//  The PEs are NOT fed three different columns -- there is no line buffer
+//  here. Every PE sees the SAME i_data on the SAME cycle; they differ only in
+//  which kernel column they apply (weights_cur[kw*K +: K]) and which output
+//  column their result is credited to:
+//
+//      input column c  ->  output column c-kw  through PE kw
+//
+//  So one input column lands in KERNEL_SIZE output columns at once. That is
+//  why exactly KERNEL_SIZE output columns are ever in flight, and why the
+//  accumulator needs exactly KERNEL_SIZE slots: slot0/1/2 are the three
+//  consecutive values (c-kw) % KERNEL_SIZE, so bank b always holds the output
+//  column j with j % KERNEL_SIZE == b.
+//
 //  ONE replica axis collapses onto this pipeline. pad.v presents each column
 //  position as an ic x row sweep and tags every beat with:
 //
@@ -28,6 +41,18 @@
 //  ic_last_in only gates the two places that mean "a real input column has
 //  fully landed": the input-column counter and the emit trigger. Without it
 //  those would fire once per input channel instead of once per column.
+//
+//  `start` is the counterpart and fires the OTHER way: pad pulses it at row 0
+//  of every ic sweep, so pe.v's history and r_out_row restart per channel --
+//  correct, since each sweep is a fresh column of data. The accumulator is the
+//  one thing that deliberately does NOT reset there; that omission IS the
+//  channel sum.
+//
+//  Emission is column-major: when a column completes, all output_h rows of one
+//  output column stream out back-to-back, and each cell is zeroed as it is
+//  read, handing its slot to output column emit_col+KERNEL_SIZE. Downstream
+//  ordering (maxpool's row-pair-then-column-pair staging, and the host's
+//  pool_col-outer collection order) follows from that.
 //
 //  Geometry is RUNTIME (i_padded_w / i_padded_h); the MAX_* parameters bound
 //  array and bus widths. Accumulator address arithmetic deliberately uses the
