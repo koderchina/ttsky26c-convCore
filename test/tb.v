@@ -28,31 +28,34 @@ module tb ();
 `endif
 
   // ---- Utility wires --------------------------------------------------------
-  // Named aliases for the packed handshake bits, so a waveform shows the
-  // protocol instead of anonymous uio slices. Read-only: the cocotb driver
-  // still owns ui_in / uio_in as whole bytes (see Pins in tt_testbench.py --
-  // mode/in_valid and out_ready share uio_in, so one writer composes it all).
+  // Named aliases for the SPI pins and status levels, so a waveform shows the
+  // protocol instead of anonymous ui/uio slices. Read-only: the cocotb SPI
+  // master in tt_testbench.py still owns ui_in as a whole byte, since SCK, CS
+  // and MOSI share it and one writer has to compose all three.
 
-  // Host -> design, uio_in[2:0]
-  wire       mode      = uio_in[0];   // 0 = PROGRAM, 1 = STREAM
-  wire       in_valid  = uio_in[1];   // ui_in holds a byte this cycle
-  wire       out_ready = uio_in[2];   // host can accept an output byte
+  // Host -> design, ui_in[2:0]
+  wire       sck       = ui_in[0];    // SPI mode 0 shift clock
+  wire       cs        = ui_in[1];    // session enable, active high
+  wire       mosi      = ui_in[2];
 
-  // Design -> host, uio_out[5:3]
-  wire       in_ready  = uio_out[3];  // design can accept a byte on ui_in
-  wire       out_valid = uio_out[4];  // uo_out holds a valid pooled byte
-  wire       busy      = uio_out[5];  // mid-frame (STREAM / DRAIN)
+  // Design -> host
+  wire       miso      = uio_out[0];  // valid while uio_oe[0] is high
+  wire       miso_oe   = uio_oe[0];
+  wire       done      = uo_out[0];   // frame complete
+  wire       busy      = uo_out[1];   // a session is open
+  wire       err       = uo_out[2];   // unknown command
 
-  // Nibble views of the shared data byte. PROGRAM and STREAM both send two
-  // 4-bit values per byte, low nibble first; output carries one pooled value
-  // per byte in the low nibble, high nibble zero.
-  wire [3:0] in_lo     = ui_in[3:0];
-  wire [3:0] in_hi     = ui_in[7:4];
-  wire [3:0] out_value = uo_out[3:0];
-
-  // A byte only actually moves on an edge where both sides agree.
-  wire       in_xfer   = in_valid  && in_ready;
-  wire       out_xfer  = out_valid && out_ready;
+  // Peek at the design's own view of the byte stream. These reach into the
+  // DUT rather than the pins, which is exactly what makes them useful in a
+  // waveform: they show where a byte was consumed instead of just shifted.
+`ifndef GL_TEST
+  wire       rx_valid  = user_project.u_top.rx_valid;
+  wire [7:0] rx_data   = user_project.u_top.rx_data;
+  wire [7:0] tx_data   = user_project.u_top.tx_data;
+  wire       grant     = user_project.u_top.grant_w;
+  wire       nib_take  = user_project.u_top.nib_take;
+  wire [2:0] state     = user_project.u_top.state;
+`endif
 
   tt_um_koderchina_convCore user_project (
 

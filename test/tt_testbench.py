@@ -9,15 +9,26 @@ Every `dut` below is the tb.v wrapper (TOPLEVEL = tb), not the design itself, so
 `dut.ui_in` / `dut.uio_out` / ... are tb's own regs and wires. tb.v deliberately
 mirrors the tt_um_* port names, which is why the driver needs no adaptation.
 
-Drives the design through its TinyTapeout pins:
+Drives the design as a 4-wire SPI mode-0 master:
 
-  ui_in[7:0]   shared data byte — TWO 4-bit values, low nibble first
-  uio_in[0]    mode       0 = PROGRAM, 1 = STREAM
-  uio_in[1]    in_valid   ui_in holds a byte this cycle
-  uio_in[2]    out_ready  testbench can accept an output byte this cycle
-  uio_out[3]   in_ready   DUT can accept a byte on ui_in this cycle
-  uio_out[4]   out_valid  uo_out holds a valid pooled-output byte
-  uio_out[5]   busy       1 whenever mid-frame
+  ui_in[0]     SCK    shift clock, bit-banged from clk (SCK_HALF cycles/half)
+  ui_in[1]     CS     session enable, active HIGH
+  ui_in[2]     MOSI   serial data in
+  uio_out[0]   MISO   serial data out, valid while uio_oe[0] is high
+
+A session is CS-active. Its FIRST byte is a command — 0x01 PROG, 0x02 STREAM,
+0x03 RESET — and every byte the design returns is a status byte:
+
+  bit 7 OVAL   bits[3:0] carry a pooled value
+  bit 6 RDY    the NEXT transfer may carry a data byte
+  bit 5 DONE   frame complete, all pooled values delivered
+  bit 4 ERR    unknown command
+
+RDY is credit, not a level: what you receive during a transfer authorises the
+transfer AFTER it, because the design latched that byte before the current one
+started. Send filler (0x00) whenever RDY is low — it is discarded on-chip. A
+host that ignores RDY silently loses bytes, since filler and pixel bytes are
+indistinguishable on the wire.
 
 ONE OUTPUT CHANNEL PER PASS
 ---------------------------
@@ -39,7 +50,7 @@ crosses the pins, the DUT counts internally):
 Region boundaries come from the compile-time MAX_* envelope, not the
 programmed channel count, so the image is always TOTAL_REGS nibbles and unused
 channel slots are simply written with don't-care values. TOTAL_REGS is ODD, so
-the final pin byte carries one real nibble plus a don't-care one; the DUT gates
+the final byte carries one real nibble plus a don't-care one; the DUT gates
 that extra nibble off because prog_addr has already reached TOTAL_REGS.
 
 STREAM order is column-major, input-channel in the middle, row innermost:
@@ -47,9 +58,10 @@ STREAM order is column-major, input-channel in the middle, row innermost:
   for col: for ic: for row in 0,2,..H_IN-2:
       byte = {pix[row+1][ic][col], pix[row][ic][col]}
 
-Output is produced WHILE input is still arriving, so the drain runs
-concurrently in a background monitor rather than as a separate phase. Each
-pooled value is one output byte: the value in [3:0], zero in [7:4].
+Output is produced WHILE input is still arriving, and SPI is full duplex, so
+there is no separate drain phase and no background monitor: the same transfers
+that carry pixels carry the pooled values back. The design counts the frame's
+bytes itself, so the host just keeps clocking until DONE.
 """
 
 import cocotb
@@ -115,24 +127,11 @@ OUT_W    = PADDED_W - K + 1
 POOL_H   = OUT_H // 2
 POOL_W   = OUT_W // 2
 
-OUT_BYTES = POOL_H * POOL_W        # one byte per pooled value
+OUT_BYTES = POOL_H * POOL_W        # one status byte per pooled value
 
 INT_MIN = -(1 << (DATA_WIDTH - 1))     # -8
 INT_MAX = (1 << (DATA_WIDTH - 1)) - 1  # +7
 NMASK   = (1 << DATA_WIDTH) - 1
-
-# uio_in bit positions (testbench → DUT)
-UIO_IN_MODE      = 0
-UIO_IN_VALID     = 1
-UIO_IN_OUT_READY = 2
-
-# uio_out bit positions (DUT → testbench)
-UIO_OUT_IN_READY  = 3
-UIO_OUT_OUT_VALID = 4
-UIO_OUT_BUSY      = 5
-
-MODE_PROGRAM = 0
-MODE_STREAM  = 1
 
 
 def to_signed(raw):
@@ -274,122 +273,168 @@ def stream_bytes(input_maps):
 
 
 # =============================================================================
-# Pin helpers
+# SPI master — the whole host side of the protocol
 # =============================================================================
+# The DUT is an SPI mode-0 slave sampled in the clk domain (see spi_slave.v),
+# so SCK is just another signal driven from the clock: SCK_HALF clk cycles per
+# half period. SCK_HALF = 4 is exactly the DUT's 8x oversampling requirement.
+#
+# Per bit, mode 0:
+#   * MOSI is driven and SCK dropped low; the slave sees the falling edge ~3
+#     clk later and puts the next MISO bit up.
+#   * MISO is sampled just before SCK rises (SETTLE/ReadOnly, so gate-level
+#     delays have resolved).
+#   * SCK rises; the slave samples MOSI ~3 clk later.
+# With SCK_HALF = 4 the sample point sits one clk cycle after the slave has
+# updated MISO (tx_shift lands 3 clk after the falling edge) -- that single
+# cycle IS the margin, which is why 8x is the floor and not 6x.
 
-def pack_uio_in(mode=0, in_valid=0, out_ready=1):
-    return (((mode & 1) << UIO_IN_MODE)
-            | ((in_valid & 1) << UIO_IN_VALID)
-            | ((out_ready & 1) << UIO_IN_OUT_READY))
+UI_SCK   = 0
+UI_CS    = 1
+UI_MOSI  = 2
+UIO_MISO = 0
+
+SCK_HALF = int(os.environ.get("SCK_HALF_CLKS", "4"))   # clk cycles per SCK half
+
+# Commands (first byte of a session)
+CMD_PROG   = 0x01
+CMD_STREAM = 0x02
+CMD_RESET  = 0x03
+
+# Status byte, returned on MISO during every transfer
+ST_OVAL = 0x80      # bits[3:0] carry a pooled value
+ST_RDY  = 0x40      # the NEXT transfer may carry a data byte
+ST_DONE = 0x20      # frame complete, every pooled value delivered
+ST_ERR  = 0x10      # unknown command
+
+# What the design sends back during the command transfer of every session.
+ST_SESSION_OPEN = ST_RDY
+
+# uo_out status levels (pollable without clocking SPI)
+UO_DONE = 0
+UO_BUSY = 1
+UO_ERR  = 2
 
 
-class Pins:
-    """Single owner of uio_in.
+class SpiMaster:
+    """Bit-bangs SPI mode 0 onto ui_in and reads MISO back off uio_out.
 
-    mode/in_valid (driven by the sender) and out_ready (driven by the output
-    monitor) share one pin byte, so both writers compose the WHOLE byte from
-    this shared state. That way it does not matter which of them writes last
-    within a cycle -- they always produce the same value.
+    SCK, CS and MOSI share ui_in, so this object is the single owner of that
+    byte -- there is no second driver to race with, unlike the old ready/valid
+    pin driver where the sender and the output monitor shared uio_in.
+
+    `slow_pattern` models a host that dawdles: each 0 in the pattern inserts a
+    whole idle byte-time after a transfer. It changes nothing about
+    correctness, it just leaves the design's output FIFO sitting full for
+    longer, which is what stalls the input stream and exercises the credit
+    mechanism.
     """
 
-    def __init__(self, dut):
-        self.dut       = dut
-        self.mode      = MODE_PROGRAM
-        self.in_valid  = 0
-        self.out_ready = 1
-
-    def drive(self):
-        self.dut.uio_in.value = pack_uio_in(self.mode, self.in_valid,
-                                            self.out_ready)
-
-    def set(self, **kw):
-        for k, v in kw.items():
-            setattr(self, k, v)
-        self.drive()
-
-
-def uio_out_bit(dut, bit):
-    return (int(dut.uio_out.value) >> bit) & 1
-
-
-async def _send_byte(dut, pins, value, mode):
-    """Drive one byte, waiting for the clock edge that actually consumes it.
-
-    in_ready is combinational over registered DUT state (never depends on
-    in_valid), so sampling it via RisingEdge+ReadOnly gives the value as
-    updated BY that edge -- i.e. what gates consumption at the *next* edge,
-    not the one just observed. Treating that as "already consumed" and moving
-    on races ahead of the DUT and silently drops a byte at every handshake
-    transition. So: sample ready via ReadOnly BEFORE the edge, and only treat
-    the byte as sent once that edge has actually passed.
-
-    Being combinational is also why the sample has to wait SETTLE first -- at
-    gate level that path has not resolved at edge+0.
-    """
-    dut.ui_in.value = int(value) & 0xFF
-    pins.set(mode=mode, in_valid=1)
-    while True:
-        await SETTLE
-        await ReadOnly()
-        ready = uio_out_bit(dut, UIO_OUT_IN_READY)
-        await RisingEdge(dut.clk)
-        if ready:
-            break
-    await STEP
-    pins.set(in_valid=0)
-
-
-class OutputMonitor:
-    """Drives out_ready and collects every byte the handshake actually accepts.
-
-    out_ready is set at the TOP of each cycle (before ReadOnly, which forbids
-    writes) so the DUT's combinational serializer sees it the same cycle. A
-    byte is consumed only on an edge where out_valid AND out_ready were both
-    high beforehand -- with a stall pattern that is no longer every valid
-    cycle, which is exactly what exercises the output FIFO.
-    """
-
-    def __init__(self, dut, pins, ready_pattern=None):
+    def __init__(self, dut, slow_pattern=None):
         self.dut     = dut
-        self.pins    = pins
-        self.bytes   = []
-        self.pattern = ready_pattern or [1]
+        self.sck     = 0
+        self.cs      = 0
+        self.mosi    = 0
+        self.pattern = slow_pattern or [1]
         self.i       = 0
 
-    async def run(self):
-        while True:
-            self.pins.set(out_ready=self.pattern[self.i % len(self.pattern)])
-            self.i += 1
-            await SETTLE
-            await ReadOnly()
-            byte = None
-            if uio_out_bit(self.dut, UIO_OUT_OUT_VALID) and self.pins.out_ready:
-                byte = int(self.dut.uo_out.value) & 0xFF
+    def _drive(self):
+        self.dut.ui_in.value = ((self.sck  << UI_SCK)
+                                | (self.cs   << UI_CS)
+                                | (self.mosi << UI_MOSI))
+
+    async def _hold(self, cycles):
+        for _ in range(cycles):
             await RisingEdge(self.dut.clk)
-            if byte is not None:
-                self.bytes.append(byte)
+        await STEP
+
+    async def _sample_miso(self):
+        """One clk cycle long, ending just past a rising edge."""
+        await SETTLE
+        await ReadOnly()
+        oe  = (int(self.dut.uio_oe.value)  >> UIO_MISO) & 1
+        bit = (int(self.dut.uio_out.value) >> UIO_MISO) & 1
+        assert oe, "MISO is not driven while CS is active"
+        await RisingEdge(self.dut.clk)
+        await STEP
+        return bit
+
+    async def select(self):
+        self.cs = 1
+        self._drive()
+        await self._hold(2 * SCK_HALF)
+
+    async def deselect(self):
+        self.cs   = 0
+        self.mosi = 0
+        self._drive()
+        await self._hold(2 * SCK_HALF)
+
+    async def xfer(self, tx):
+        """One 8-bit full-duplex transfer. Returns the status byte."""
+        rx = 0
+        for i in range(8):
+            self.mosi = (int(tx) >> (7 - i)) & 1
+            self.sck  = 0
+            self._drive()
+            await self._hold(SCK_HALF - 1)
+            rx = (rx << 1) | await self._sample_miso()
+
+            self.sck = 1
+            self._drive()
+            await self._hold(SCK_HALF)
+
+        self.sck = 0
+        self._drive()
+
+        if not self.pattern[self.i % len(self.pattern)]:
+            await self._hold(16 * SCK_HALF)     # one idle byte-time
+        self.i += 1
+
+        return rx
 
 
-def decode_values(byte_list):
-    """Inverse of top.v's serializer: one pooled value per byte, low nibble."""
-    for byte in byte_list:
-        assert (byte >> DATA_WIDTH) == 0, (
-            f"output byte 0x{byte:02x} has a non-zero high nibble"
-        )
-    return [to_signed(byte & NMASK) for byte in byte_list]
+async def read_status_pins(dut):
+    """The uo_out status levels, sampled once they have settled.
+
+    DONE / BUSY / ERR are the same bits the status byte carries, brought out as
+    levels so a host can poll or interrupt on them without clocking SPI.
+    """
+    await SETTLE
+    await ReadOnly()
+    raw = int(dut.uo_out.value)
+    await RisingEdge(dut.clk)
+    await STEP
+    return {
+        "done": (raw >> UO_DONE) & 1,
+        "busy": (raw >> UO_BUSY) & 1,
+        "err":  (raw >> UO_ERR)  & 1,
+    }
+
+
+class Collector:
+    """Accumulates every pooled value the session loop pulls off MISO.
+
+    There is no background monitor any more: output is carried by the same
+    transfers that carry input, so the session loop below IS the drain.
+    """
+
+    def __init__(self):
+        self.values = []
 
 
 # =============================================================================
 # DUT sequencing
 # =============================================================================
 
-async def reset_dut(dut, pins):
+async def reset_dut(dut, spi):
     if hasattr(dut, 'VPWR'):
         dut.VPWR.value = 1
         dut.VGND.value = 0
-    dut.ena.value   = 1
-    dut.ui_in.value = 0
-    pins.set(mode=MODE_PROGRAM, in_valid=0)
+    dut.ena.value    = 1
+    dut.uio_in.value = 0
+    spi.sck = spi.cs = spi.mosi = 0
+    spi._drive()
     dut.rst_n.value = 0
     for _ in range(5):
         await RisingEdge(dut.clk)
@@ -398,60 +443,76 @@ async def reset_dut(dut, pins):
     await STEP
 
 
-async def enter_program(dut, pins):
-    """Drop mode and wait until the FSM has actually returned to PROGRAM.
+async def program(dut, spi, kernels, bias):
+    """CMD_PROG session: TOTAL_REGS nibbles, two per byte, from address 0."""
+    image = image_to_bytes(build_register_image(kernels, bias))
 
-    After a frame drains, the DUT re-enters STREAM (mode was still high when
-    the last byte was accepted). Programming the next output channel's weights
-    must not begin until busy has fallen, or the first register byte would be
-    consumed as a stream sample instead.
-    """
-    pins.set(mode=MODE_PROGRAM, in_valid=0)
-    for _ in range(200):
-        await SETTLE
-        await ReadOnly()
-        in_prog = uio_out_bit(dut, UIO_OUT_BUSY) == 0
-        await RisingEdge(dut.clk)
-        if in_prog:
-            await STEP
-            return
-    raise AssertionError("FSM never returned to PROGRAM")
-
-
-async def program(dut, pins, kernels, bias):
-    await enter_program(dut, pins)
-    for byte in image_to_bytes(build_register_image(kernels, bias)):
-        await _send_byte(dut, pins, byte, MODE_PROGRAM)
-    dut._log.info("Programmed %d register nibbles", TOTAL_REGS)
-
-
-async def stream_and_collect(dut, pins, input_maps, mon):
-    """Raise mode to STREAM, push every input byte, then let the tail drain.
-
-    Output is full-duplex with input -- most of the frame's bytes arrive
-    WHILE input is still being sent, not after. The target must be captured
-    against the baseline before any of this frame's bytes have gone out, or
-    the bytes that already arrived during streaming get double-counted on
-    top of themselves.
-    """
-    target = len(mon.bytes) + OUT_BYTES
-
-    pins.set(mode=MODE_STREAM, in_valid=0)
-    await RisingEdge(dut.clk)
-    await STEP
-
-    for byte in stream_bytes(input_maps):
-        await _send_byte(dut, pins, byte, MODE_STREAM)
-
-    pins.set(in_valid=0)
-
-    for _ in range(400 * OUT_BYTES + 40000):
-        if len(mon.bytes) >= target:
-            break
-        await RisingEdge(dut.clk)
-    assert len(mon.bytes) >= target, (
-        f"timed out draining: got {len(mon.bytes)}, wanted {target} bytes"
+    await spi.select()
+    st = await spi.xfer(CMD_PROG)
+    assert st == ST_SESSION_OPEN, (
+        f"session-open byte was 0x{st:02x}, expected 0x{ST_SESSION_OPEN:02x}"
     )
+
+    for byte in image:
+        # Register writes never stall, but obey the credit rule regardless:
+        # it is the same loop the streaming phase needs.
+        while not (st & ST_RDY):
+            st = await spi.xfer(0x00)
+        st = await spi.xfer(byte)
+
+    await spi.deselect()
+    dut._log.info("Programmed %d register nibbles in %d bytes",
+                  TOTAL_REGS, len(image))
+
+
+async def stream_and_collect(dut, spi, input_maps, mon):
+    """CMD_STREAM session: push pixels, pull pooled values, same transfers.
+
+    The design knows the frame length from its own config registers, so it
+    stops taking input by itself and the host simply keeps clocking until
+    DONE. Filler bytes sent while RDY is low are discarded on-chip.
+    """
+    data   = stream_bytes(input_maps)
+    sent   = 0
+    values = []
+
+    await spi.select()
+    st = await spi.xfer(CMD_STREAM)
+    assert st == ST_SESSION_OPEN, (
+        f"session-open byte was 0x{st:02x}, expected 0x{ST_SESSION_OPEN:02x}"
+    )
+
+    # Generous: every byte plus every value could in principle need its own
+    # transfer, and a stalled column boundary costs a few filler transfers.
+    budget = 8 * (len(data) + OUT_BYTES) + 1000
+
+    while not (st & ST_DONE):
+        send = (sent < len(data)) and bool(st & ST_RDY)
+        rx   = await spi.xfer(data[sent] if send else 0x00)
+        if send:
+            sent += 1
+        if rx & ST_OVAL:
+            values.append(to_signed(rx & NMASK))
+        assert not (rx & ST_ERR), "design reported ERR (unknown command)"
+        st = rx
+
+        budget -= 1
+        assert budget > 0, (
+            f"frame never completed: sent {sent}/{len(data)} bytes, "
+            f"collected {len(values)}/{OUT_BYTES} values"
+        )
+
+    await spi.deselect()
+
+    assert sent == len(data), (
+        f"design stopped taking input after {sent}/{len(data)} bytes"
+    )
+    assert len(values) == OUT_BYTES, (
+        f"got {len(values)} pooled values, expected {OUT_BYTES}"
+    )
+
+    mon.values.extend(values)
+    return values
 
 
 def random_kernels(seed, lo=-2, hi=2):
@@ -466,12 +527,10 @@ def random_input(lo=-4, hi=4):
             for _ in range(IN_CHANNELS)]
 
 
-async def run_frame(dut, pins, kernels, bias, input_maps, mon, do_program=True):
+async def run_frame(dut, spi, kernels, bias, input_maps, mon, do_program=True):
     if do_program:
-        await program(dut, pins, kernels, bias)
-    before = len(mon.bytes)
-    await stream_and_collect(dut, pins, input_maps, mon)
-    got = decode_values(mon.bytes[before:before + OUT_BYTES])
+        await program(dut, spi, kernels, bias)
+    got = await stream_and_collect(dut, spi, input_maps, mon)
     exp = expected_values(input_maps, kernels, bias)
     assert got == exp, (
         f"pooled feature map mismatch\n  got      {got}\n  expected {exp}"
@@ -479,10 +538,8 @@ async def run_frame(dut, pins, kernels, bias, input_maps, mon, do_program=True):
     return got
 
 
-async def start_dut(dut, ready_pattern=None):
+async def start_dut(dut, slow_pattern=None):
     cocotb.start_soon(Clock(dut.clk, CLK_PERIOD_NS, units="ns").start())
-    pins = Pins(dut)
-    await reset_dut(dut, pins)
-    mon = OutputMonitor(dut, pins, ready_pattern)
-    cocotb.start_soon(mon.run())
-    return pins, mon
+    spi = SpiMaster(dut, slow_pattern)
+    await reset_dut(dut, spi)
+    return spi, Collector()

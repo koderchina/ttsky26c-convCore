@@ -6,17 +6,17 @@
  * The real design lives in top.v (and the modules below it); this file only
  * adapts it to the tt_um_* pin contract.
  *
- * PIN MAP (see top.v's header for the full protocol)
- *   ui_in[7:0]   data byte — TWO 4-bit values, low nibble first
- *   uio_in[0]    mode       0 = PROGRAM (write config/weight/bias), 1 = STREAM
- *   uio_in[1]    in_valid   ui_in holds a byte this cycle
- *   uio_in[2]    out_ready  host can accept an output byte this cycle
- *   uio_in[7:3]  unused     (inputs, ignored)
- *   uo_out[3:0]  pooled output value   uo_out[7:4] = 0
- *   uio_out[3]   in_ready   design can accept a byte on ui_in this cycle
- *   uio_out[4]   out_valid  uo_out holds a valid pooled byte this cycle
- *   uio_out[5]   busy       1 whenever mid-frame (STREAM / DRAIN)
- *   uio_out[7:6], uio_out[2:0]  unused, driven to 0
+ * PIN MAP — a 4-wire SPI mode-0 slave (see top.v's header for the protocol)
+ *   ui_in[0]     SCK    host shift clock
+ *   ui_in[1]     CS     session enable, active HIGH
+ *   ui_in[2]     MOSI   serial data in
+ *   ui_in[7:3]   unused (inputs, ignored)
+ *   uio[0]       MISO   serial data out, Hi-Z while CS is inactive
+ *   uio[7:1]     unused (inputs)
+ *   uo_out[0]    DONE   frame complete, every pooled value read out
+ *   uo_out[1]    BUSY   a session is open
+ *   uo_out[2]    ERR    unknown command
+ *   uo_out[7:3]  unused, driven to 0
  */
 
 `default_nettype none
@@ -38,17 +38,18 @@ module tt_um_koderchina_convCore (
   //
   // ena is ignored. top.v has its own ena port that gates its outputs, so it is
   // tied high to make that gating a constant (synthesis folds it away) and the
-  // real ena pin is absorbed by _unused below. That leaves uio_oe a STATIC
-  // 8'b0011_1000: uio[5:3] are outputs (busy / out_valid / in_ready), all other
-  // bidirectional pins are inputs.
+  // real ena pin is absorbed by _unused below. uio_oe is then just the MISO
+  // output enable: 8'b0000_0001 while CS is active, all-input otherwise, so the
+  // MISO pad can share a bus with other SPI slaves.
   top #(
-      .DATA_WIDTH      (4),     // nibble width; two per pin byte
+      .DATA_WIDTH      (4),     // nibble width; two per host byte
       .KERNEL_SIZE     (3),
       .MAX_H_IN        (8),
       .MAX_W_IN        (1024),
       .MAX_IN_CHANNELS (4),
       .MAX_PAD         (1),
-      .REG_ADDR_W      (9)      // must cover TOTAL_REGS
+      .REG_ADDR_W      (9),     // must cover TOTAL_REGS
+      .CS_ACTIVE_HIGH  (1)      // 0 for a conventional active-low SS
   ) u_top (
       .clk     (clk),
       .rst_n   (rst_n),

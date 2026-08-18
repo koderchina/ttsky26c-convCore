@@ -14,6 +14,7 @@ SRC_DIR = $(PWD)/../src
 PROJECT_SOURCES = \
 	tt_um_koderchina_convCore.v \
 	top.v \
+	spi_slave.v \
 	convCore.v \
 	convLayer.v \
 	conv.v \
